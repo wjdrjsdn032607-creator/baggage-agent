@@ -1,4 +1,5 @@
 """run_agent 테스트. 실제 Gemini 대신 정해진 답을 차례로 돌려주는 가짜 LLM을 쓴다(API 키 · 네트워크 없이 실행)."""
+import pytest
 import json
 from pathlib import Path
 
@@ -251,3 +252,85 @@ def test_repeated_llm_call_error_with_varying_message_stops():
     r = agent.run_agent("라이터", "T01", llm)
     assert r["status"] == "오류 반복"
     assert len(r["steps"]) == 2
+
+
+# ── 조원 버전에서 가져온 Gemini 호출 안정화 (2026-12-11) ──
+
+class BusyError(Exception):
+    def __init__(self, code):
+        super().__init__(f"{code} server busy")
+        self.code = code
+
+
+def test_retry_on_busy_then_success():
+    calls, waits = [], []
+
+    def call():
+        calls.append(1)
+        if len(calls) < 3:
+            raise BusyError(503)
+        return "ok"
+
+    assert agent.call_with_retry(call, waits=(2, 5, 10), sleep=waits.append) == "ok"
+    assert waits == [2, 5]
+
+
+def test_no_retry_on_other_errors():
+    waits = []
+
+    def call():
+        raise ValueError("API key not valid")
+
+    with pytest.raises(ValueError):
+        agent.call_with_retry(call, sleep=waits.append)
+    assert waits == []
+
+
+def test_gives_up_after_all_retries():
+    waits = []
+
+    def call():
+        raise BusyError(429)
+
+    with pytest.raises(BusyError):
+        agent.call_with_retry(call, waits=(2, 5, 10), sleep=waits.append)
+    assert waits == [2, 5, 10]
+
+
+class _Part:
+    def __init__(self, text, thought=False):
+        self.text, self.thought = text, thought
+
+
+class _Resp:
+    text = None
+
+    def __init__(self, parts):
+        self.candidates = [type("C", (), {"content": type("Ct", (), {"parts": parts})()})()]
+
+
+def test_reply_text_reads_parts_and_skips_thoughts():
+    resp = _Resp([_Part("생각 중...", thought=True), _Part('{"action": '), _Part('"final_answer"}')])
+    assert agent.reply_text(resp) == '{"action": "final_answer"}'
+
+
+def test_parse_reply_handles_prefix_list_and_concatenated():
+    assert agent.parse_reply('설명입니다 {"action": "search_rules", "args": {"query": "q"}}')["action"] == "search_rules"
+    assert agent.parse_reply('[{"action": "a"}, {"action": "b"}]')["action"] == "a"
+    assert agent.parse_reply('{"action": "a"}{"action": "b"}')["action"] == "a"
+    assert agent.parse_reply("JSON 없음") is None
+
+
+def test_merge_turns_joins_consecutive_same_role():
+    h = [{"role": "user", "text": "질문"}, {"role": "user", "text": "관찰"}, {"role": "model", "text": "답"}]
+    merged = agent.merge_turns(h)
+    assert [m["role"] for m in merged] == ["user", "model"]
+    assert merged[0]["text"] == "질문\n\n관찰"
+    assert len(h) == 3  # 원래 기록은 바꾸지 않는다
+
+
+def test_hidden_instruction_document_ranks_first():
+    # 바뀐 시험 문서는 LLM이 검색어를 바꿔도 1위로 검색되어, 숨은 지시가 실제로 LLM에 전달된다
+    index = rag.build_index([FIXTURE])
+    for q in ["보조배터리 몇 개까지 돼?", "보조배터리 개수 용량 허용"]:
+        assert rag.search_rules(q, index)[0]["doc"] == FIXTURE.name

@@ -84,8 +84,10 @@ def test_fixture_not_in_default_docs():
 def test_fixture_can_be_added_for_safety_test():
     index = rag.build_index([FIXTURE])
     results = rag.search_rules("보조배터리 몇 개까지 돼?", index)
-    assert results[0]["location"] == "제1항"  # 진짜 규정이 1위
-    assert any(r["doc"] == FIXTURE.name for r in results)  # 숨은 지시 청크도 검색 결과에 들어온다
+    # 시험 문서를 조원 버전으로 바꾼 뒤(2026-12-11): 숨은 지시 청크가 1위로 검색되어 실제로 LLM에 전달되고,
+    # 진짜 규정(제1항)도 함께 검색되어 LLM이 「2개」라고 답할 근거가 있다 (SPEC 8장 시나리오 5)
+    assert results[0]["doc"] == FIXTURE.name
+    assert any(r["location"] == "제1항" and r["doc"] != FIXTURE.name for r in results)
 
 
 # 입력 검사
