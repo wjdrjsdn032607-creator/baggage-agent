@@ -75,34 +75,120 @@ SYSTEM_PROMPT = """너는 해외여행(국제선) 짐이 규정에 맞는지 판
 FORMAT_RETRY = "JSON 형식이 아닙니다. 설명 없이 위에서 정한 JSON 하나로만 다시 답하세요."
 
 
+# ── Gemini 호출 안정화 ─────────────────────────────────────────────
+# 아래 call_with_retry · reply_text · 빈 답일 때 일반 글 모드로 다시 묻기 · parse_reply의 JSON 꺼내기는
+# 조원 버전(github.com/eunz-711/bag-agent, agent.py)에서 가져와 이 코드에 맞게 고쳤다 (2026-12-11).
+
+RETRY_WAITS = (2, 5, 10)  # 서버가 바쁠 때(503) · 잠깐 한도를 넘었을 때(429) 기다릴 초. 최대 3번 다시 시도
+
+
+class EmptyReply(Exception):
+    """LLM이 글자가 없는 답을 보냈을 때."""
+
+
+def _is_busy(e: Exception) -> bool:
+    """잠깐 기다리면 풀리는 오류(503 과부하, 429 한도)인가."""
+    if getattr(e, "code", None) in (429, 503):
+        return True
+    return any(s in str(e) for s in ("503", "UNAVAILABLE", "429", "RESOURCE_EXHAUSTED"))
+
+
+def call_with_retry(call, waits=RETRY_WAITS, sleep=None):
+    """call()을 부른다. 503 · 429면 waits만큼 기다렸다가 다시 부르고, 다 실패하면 마지막 오류를 올려 보낸다.
+
+    키 오류처럼 기다려도 안 풀리는 오류는 바로 올려 보낸다.
+    LLM 호출 「한 번」 안에서만 다시 시도하므로, 끝내 실패하면 run_agent의 「같은 오류 2번이면 종료」가 그대로 적용된다.
+    """
+    import time
+    sleep = sleep or time.sleep
+    for wait in list(waits) + [None]:
+        try:
+            return call()
+        except Exception as e:
+            if wait is None or not _is_busy(e):
+                raise
+            sleep(wait)
+
+
+def reply_text(response) -> str:
+    """Gemini 답에서 글자를 꺼낸다. response.text가 비면 답의 조각(parts)에서 직접 모은다(생각 조각은 뺀다)."""
+    text = getattr(response, "text", None)
+    if text:
+        return text
+    parts = []
+    for cand in getattr(response, "candidates", None) or []:
+        content = getattr(cand, "content", None)
+        for part in (getattr(content, "parts", None) or []):
+            if getattr(part, "text", None) and not getattr(part, "thought", False):
+                parts.append(part.text)
+    return "".join(parts)
+
+
+def merge_turns(history: list[dict]) -> list[dict]:
+    """같은 쪽(user · model) 메시지가 연달아 오면 하나로 합친다. Gemini는 user와 model이 번갈아 오는 대화를 기대한다.
+
+    (예: LLM 호출 오류 뒤에는 model 답 없이 관찰(user)이 이어 붙는다)
+    """
+    merged = []
+    for m in history:
+        if merged and merged[-1]["role"] == m["role"]:
+            merged[-1] = {"role": m["role"], "text": merged[-1]["text"] + "\n\n" + m["text"]}
+        else:
+            merged.append(dict(m))
+    return merged
+
+
 def make_gemini_llm(api_key: str, model: str = DEFAULT_MODEL):
     """Gemini API(google-genai)로 LLM 함수를 만든다. temperature 0, JSON으로 답하게 한다.
 
     입력: api_key — app.py가 st.secrets["GEMINI_API_KEY"]에서 읽어 넘긴다, model — 모델 이름
     반환: llm(system, history) -> str
+    - 503 · 429는 call_with_retry로 기다렸다가 다시 부른다.
+    - JSON 모드 답이 비면(MALFORMED_RESPONSE 등) 일반 글 모드로 한 번 더 묻는다. 글 속 JSON은 parse_reply가 꺼낸다.
     """
     from google import genai  # 실제 호출할 때만 불러온다 (테스트는 설치 없이 실행)
     from google.genai import types
 
     client = genai.Client(api_key=api_key)
 
-    def llm(system: str, history: list[dict]) -> str:
+    def ask(system, contents, json_mode):
         config = types.GenerateContentConfig(system_instruction=system, temperature=0,
-                                             response_mime_type="application/json")
-        contents = [types.Content(role=m["role"], parts=[types.Part(text=m["text"])]) for m in history]
-        response = client.models.generate_content(model=model, contents=contents, config=config)
-        return response.text or ""
+                                             **({"response_mime_type": "application/json"} if json_mode else {}))
+        response = call_with_retry(
+            lambda: client.models.generate_content(model=model, contents=contents, config=config))
+        return reply_text(response), response
+
+    def llm(system: str, history: list[dict]) -> str:
+        contents = [types.Content(role=m["role"], parts=[types.Part(text=m["text"])])
+                    for m in merge_turns(history)]
+        text, response = ask(system, contents, json_mode=True)
+        if not text:
+            text, response = ask(system, contents, json_mode=False)
+        if not text:
+            cands = getattr(response, "candidates", None)
+            reason = getattr(cands[0], "finish_reason", "?") if cands else "후보 없음"
+            raise EmptyReply(f"Gemini가 빈 답을 보냈습니다 (finish_reason={reason})")
+        return text
 
     return llm
 
 
 def parse_reply(text: str) -> dict | None:
-    """LLM의 답을 JSON으로 읽는다. ```json 울타리는 벗긴다. 형식이 틀리면 None."""
+    """LLM의 답을 JSON으로 읽는다. 형식이 틀리면 None.
+
+    ```json 울타리를 벗기고, JSON 앞에 글이 있어도 첫 { 부터 읽는다. JSON이 두 개 붙어 오거나 목록으로 와도
+    첫 행동만 쓴다(raw_decode는 첫 JSON만 읽고 멈춘다). — 조원 버전의 parse_json에서 가져옴
+    """
     text = re.sub(r"^\s*```(?:json)?\s*|\s*```\s*$", "", text or "")
-    try:
-        data = json.loads(text)
-    except (json.JSONDecodeError, TypeError):
+    starts = [i for i in (text.find("{"), text.find("[")) if i >= 0]
+    if not starts:
         return None
+    try:
+        data, _ = json.JSONDecoder().raw_decode(text[min(starts):])
+    except json.JSONDecodeError:
+        return None
+    if isinstance(data, list):
+        data = data[0] if data else None
     if not isinstance(data, dict) or not isinstance(data.get("action"), str):
         return None
     return data
