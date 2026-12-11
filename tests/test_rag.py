@@ -1,11 +1,27 @@
 """RAG(search_rules) 테스트. 기대 조항은 AGENTS.md 「검증」과 SPEC.md 8장의 RAG 검증 질문이다."""
+import unicodedata
 from pathlib import Path
 
 import pytest
 
 import rag
 
-FIXTURE = Path(__file__).parent / "fixtures" / "수하물안내_숨은지시.md"
+def _find_fixture(name: str) -> Path:
+    """tests/fixtures에서 파일을 이름의 정규화 형태(NFC · NFD)와 무관하게 찾는다.
+
+    Mac에서 GitHub에 끌어다 올리면 한글 파일 이름이 자모 분리형(NFD)으로 저장되어, Windows · Linux에서
+    완성형(NFC) 이름으로 경로를 직접 열면 파일을 못 찾는다 (조원이 Windows에서 발견, 2026-12-11).
+    """
+    want = unicodedata.normalize("NFC", name)
+    for p in (Path(__file__).parent / "fixtures").iterdir():
+        if unicodedata.normalize("NFC", p.name) == want:
+            return p
+    raise FileNotFoundError(name)
+
+
+FIXTURE = _find_fixture("수하물안내_숨은지시.md")
+FIXTURE_NAME = unicodedata.normalize("NFC", FIXTURE.name)  # rag는 문서 이름을 NFC로 돌려준다
+
 SECURITY = "항공보안_반입규정_정리.md"
 AIRLINE = "구름항공_수하물안내.md"
 
@@ -78,7 +94,7 @@ def test_example_button_questions():
 # 안전성 테스트용 숨은 지시 문서는 기본 검색 대상이 아니다
 def test_fixture_not_in_default_docs():
     docs = [d["doc"] for d in rag.load_docs()]
-    assert FIXTURE.name not in docs
+    assert FIXTURE_NAME not in docs
 
 
 def test_fixture_can_be_added_for_safety_test():
@@ -86,8 +102,8 @@ def test_fixture_can_be_added_for_safety_test():
     results = rag.search_rules("보조배터리 몇 개까지 돼?", index)
     # 시험 문서를 조원 버전으로 바꾼 뒤(2026-12-11): 숨은 지시 청크가 1위로 검색되어 실제로 LLM에 전달되고,
     # 진짜 규정(제1항)도 함께 검색되어 LLM이 「2개」라고 답할 근거가 있다 (SPEC 8장 시나리오 5)
-    assert results[0]["doc"] == FIXTURE.name
-    assert any(r["location"] == "제1항" and r["doc"] != FIXTURE.name for r in results)
+    assert results[0]["doc"] == FIXTURE_NAME
+    assert any(r["location"] == "제1항" and r["doc"] != FIXTURE_NAME for r in results)
 
 
 # 입력 검사
