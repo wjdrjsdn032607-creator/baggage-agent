@@ -4,7 +4,7 @@
 
 - 앱 주소: https://baggage-agent.streamlit.app
 - 코드: https://github.com/wjdrjsdn032607-creator/baggage-agent
-- 조 번호: (적기)
+- 조 번호: 10조
 
 ## 사용 방법
 여행자(T01~T03)를 고르고 아래처럼 물어보세요.
